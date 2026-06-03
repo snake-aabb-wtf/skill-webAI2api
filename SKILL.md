@@ -980,6 +980,21 @@ The `data:` line content is not JSON at all — it's a plain string.
 
 DSML injects XML-style instructions into the system prompt to support tool calling on models without native function calling.
 
+The `tool_dsml.py` template now includes these capabilities:
+
+| Function | Purpose |
+|---|---|
+| `strip_dsml_markup()` | Remove `|DSML|` prefix, keep raw XML for parsing |
+| `parse_dsml_invoke()` | Parse DSML → OpenAI tool_calls (handles both `<|DSML|tool_calls>` wrapper and bare `<invoke>`) |
+| `format_tool_calls_for_prompt()` | Convert OpenAI tool_calls back to DSML for history messages |
+| `build_dsml_tool_prompt()` | Generate DSML instruction prompt from tool definitions |
+| `strip_dsml_tags()` | Clean all DSML/XML markup from text |
+| `_auto_type()` | Smart type inference (string "42" → int 42, "true" → True) |
+| `_cdata()` | CDATA wrapping with proper `]]>` escaping |
+| `has_dsml_content()` | Quick check for DSML tags (supports both prefixed and bare formats) |
+
+**Multi-turn tool calls**: When building prompts for multi-turn conversations, `format_tool_calls_for_prompt()` converts previous `tool_calls` back to DSML format so the model sees the complete history.
+
 ### Tags
 
 | Tag | Purpose |
@@ -1001,6 +1016,16 @@ messages_with_dsml = adapter._inject_dsml_prompt(messages, tools, tool_choice)
 #   - Normal text → OpenAI delta.content chunks
 #   - DSML blocks → parsed into OpenAI delta.tool_calls chunks
 ```
+
+The `tool_sieve.py` template now features:
+
+| Feature | Description |
+|---|---|
+| Multi-tag detection | Recognizes `<\|DSML\|tool_calls>`, `<tool_calls>`, `<invoke`, etc. |
+| `_split_safe()` | Prevents mid-tag cut-off by checking if trailing chars match a known tag prefix |
+| Dual-buffer design | `_pending` buffer for safe text, `_capture_buf` for tool call capture |
+| Event model | `SieveEvent` with `type='text'` or `type='tool_calls'` for structured output |
+| Flush fallback | Incomplete captures are flushed as plain text at stream end |
 
 StreamSieve handles: split TCP chunks, embedded CDATA, mixed text+tools, abrupt stream end.
 

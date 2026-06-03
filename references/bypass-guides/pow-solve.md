@@ -74,16 +74,56 @@ def encode_answer(challenge, salt, answer, signature, target_path):
 
 ### WASM 求解（高性能，需提取 wasm 文件）
 
-从 HAR 或 DevTools Sources 中定位 `.wasm` 文件后：
+从 HAR 或 DevTools Sources 中定位 `.wasm` 文件。参考 deepseek-web2api-free 的生产级实现：
 
 ```python
+import json, base64, struct, threading
 from wasmtime import Store, Module, Instance
-store = Store()
-module = Module(store.engine, wasm_bytes)
-instance = Instance(store, module, [])
-exports = instance.exports(store)
-solve_fn = exports.get("wasm_solve") or exports.get("solve")
-answer = solve_fn(store, challenge, salt, expire_at, difficulty)
+
+class WASMSolver:
+    def __init__(self, wasm_bytes):
+        self.store = Store()
+        module = Module(self.store.engine, wasm_bytes)
+        self.instance = Instance(self.store, module, [])
+        self.exports = self.instance.exports(self.store)
+        self.wasm_solve = self.exports.get("wasm_solve") or self.exports.get("solve")
+        self.malloc = self.exports["__wbindgen_export_0"]
+        self.memory = self.exports["memory"]
+        self._lock = threading.Lock()
+        self._allocations = []
+
+    def _encode(self, s: str):
+        data = s.encode("utf-8")
+        ptr = self.malloc(self.store, len(data), 1)
+        self._allocations.append(ptr)
+        mem = self.memory.data_ptr(self.store)
+        for i, b in enumerate(data):
+            mem[ptr + i] = b
+        return ptr, len(data)
+
+    def _free_allocations(self):
+        free = self.exports.get("__wbindgen_export_2")
+        if free and self._allocations:
+            for ptr in self._allocations:
+                free(self.store, ptr, 0, 1)
+            self._allocations = []
+
+    def solve(self, challenge, salt, expire_at, difficulty):
+        with self._lock:
+            try:
+                prefix = f"{salt}_{expire_at}_"
+                stack_ptr = self.exports["__wbindgen_add_to_stack_pointer"](self.store, -16)
+                chal_ptr, chal_len = self._encode(challenge)
+                prefix_ptr, prefix_len = self._encode(prefix)
+                self.wasm_solve(self.store, stack_ptr, chal_ptr, chal_len,
+                                prefix_ptr, prefix_len, float(difficulty))
+                mem = self.memory.data_ptr(self.store)
+                ret = int.from_bytes(bytes(mem[stack_ptr:stack_ptr+4]), 'little', signed=True)
+                result = struct.unpack('<d', bytes(mem[stack_ptr+8:stack_ptr+16]))[0]
+                self.exports["__wbindgen_add_to_stack_pointer"](self.store, 16)
+                return int(result)
+            finally:
+                self._free_allocations()
 ```
 
 ## 集成位置

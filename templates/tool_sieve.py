@@ -1,126 +1,156 @@
-from enum import Enum, auto
-from typing import Optional
-from tool_dsml import (
-    has_dsml_content,
-    parse_dsml_invoke,
-    DSML_TAG_OPEN,
-    DSML_TAG_CLOSE,
-)
+"""
+StreamSieve — Real-time stream sieve that separates normal text
+from DSML tool call tags in SSE token streams.
+
+Features:
+  - Multi-tag detection (<|DSML|tool_calls>, <tool_calls>, <invoke, etc.)
+  - Split-safe token boundary handling (no mid-tag cut-off)
+  - Dual-buffer design (pending + capture)
+  - Event-based output (text vs tool_calls)
+  - Full flush fallback for incomplete captures
+"""
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+from tool_dsml import parse_dsml_invoke
 
 
-class SieveState(Enum):
-    NORMAL = auto()
-    CAPTURING = auto()
-
-
-class FeedResult:
-    def __init__(self):
-        self.text_parts: list[str] = []
-        self.tool_calls: list[dict] = []
-        self.pending = False
+@dataclass
+class SieveEvent:
+    type: str  # 'text' | 'tool_calls'
+    data: Any
 
 
 class StreamSieve:
-    """Real-time stream sieve that separates normal text from DSML tool call tags.
+    """Real-time stream sieve for DSML tool call detection."""
 
-    Processes SSE content chunk by chunk, character by character.
-    When a DSML opening tag is detected, switches to capture mode
-    and accumulates content until the closing tag, then parses the
-    entire DSML block.
-    """
+    _TOOL_STARTS = [
+        "<|DSML|tool_calls>",
+        "|DSML|tool_calls>",
+        "<tool_calls>",
+        "<tool_call>",
+        "<invoke ",
+        "<|DSML|invoke ",
+        "|DSML|invoke ",
+    ]
 
-    def __init__(self):
-        self._state = SieveState.NORMAL
-        self._buffer = ""
-        self._text_buffer = ""
-        self._in_dsml_tag = False
-        self._tag_depth = 0
+    def __init__(self, parse_fn: Optional[Callable] = None):
+        self.parse_fn = parse_fn
+        self._pending = ""
+        self._capture_buf = ""
+        self._capturing = False
 
-    def feed(self, chunk: str) -> FeedResult:
-        """Process a chunk of text, return separated text parts and tool calls.
+    def feed(self, chunk: str) -> list[SieveEvent]:
+        events: list[SieveEvent] = []
 
-        chunk: incoming text fragment (may be partial SSE content)
-        """
-        result = FeedResult()
+        if self._capturing:
+            self._capture_buf += chunk
+            result = self._try_finish_capture()
+            if result is not None:
+                prefix, tool_calls, suffix = result
+                if prefix:
+                    events.append(SieveEvent("text", prefix))
+                if tool_calls:
+                    events.append(SieveEvent("tool_calls", tool_calls))
+                if suffix:
+                    self._pending = suffix
+                self._capture_buf = ""
+                self._capturing = False
+                if suffix:
+                    events.extend(self.feed(""))
+            return events
 
-        for ch in chunk:
-            if self._state == SieveState.NORMAL:
-                if ch == DSML_TAG_OPEN[0]:
-                    # Possible start of DSML tag — begin watching
-                    self._buffer = ch
-                    self._state = SieveState.CAPTURING
-                    self._in_dsml_tag = True
-                    self._tag_depth = 1
-                    # Flush accumulated normal text before capture
-                    if self._text_buffer:
-                        result.text_parts.append(self._text_buffer)
-                        self._text_buffer = ""
-                else:
-                    self._text_buffer += ch
+        self._pending += chunk
+        start_idx = self._find_tool_start(self._pending)
 
+        if start_idx >= 0:
+            prefix = self._pending[:start_idx]
+            rest = self._pending[start_idx:]
+            self._pending = ""
+            if prefix:
+                events.append(SieveEvent("text", prefix))
+            self._capture_buf = rest
+            self._capturing = True
+            result = self._try_finish_capture()
+            if result is not None:
+                prefix_text, tool_calls, suffix = result
+                if prefix_text:
+                    events.append(SieveEvent("text", prefix_text))
+                if tool_calls:
+                    events.append(SieveEvent("tool_calls", tool_calls))
+                if suffix:
+                    self._pending = suffix
+                self._capture_buf = ""
+                self._capturing = False
+        else:
+            safe, hold = self._split_safe(self._pending)
+            if safe:
+                events.append(SieveEvent("text", safe))
+            self._pending = hold
+
+        return events
+
+    def flush(self) -> list[SieveEvent]:
+        events: list[SieveEvent] = []
+        if self._capturing:
+            result = self._try_finish_capture()
+            if result is not None:
+                prefix, tool_calls, suffix = result
+                if prefix:
+                    events.append(SieveEvent("text", prefix))
+                if tool_calls:
+                    events.append(SieveEvent("tool_calls", tool_calls))
+                if suffix:
+                    events.append(SieveEvent("text", suffix))
             else:
-                if self._state == SieveState.CAPTURING:
-                    self._buffer += ch
+                events.append(SieveEvent("text", self._capture_buf))
+            self._capture_buf = ""
+            self._capturing = False
+        if self._pending:
+            events.append(SieveEvent("text", self._pending))
+            self._pending = ""
+        return events
 
-                    # Track tag depth for proper nesting
-                    if DSML_TAG_OPEN in self._buffer[-len(DSML_TAG_OPEN):]:
-                        self._tag_depth += 1
-                        self._in_dsml_tag = True
+    def _find_tool_start(self, text: str) -> int:
+        for tag in self._TOOL_STARTS:
+            pos = text.find(tag)
+            if pos >= 0:
+                return pos
+        for prefix in ("<|DSML|", "|DSML|", "<tool_calls", "<tool_call", "<invoke"):
+            pos = text.find(prefix)
+            if pos >= 0:
+                return pos
+        return -1
 
-                    if DSML_TAG_CLOSE in self._buffer[-len(DSML_TAG_CLOSE):]:
-                        self._tag_depth -= 1
+    def _split_safe(self, text: str) -> tuple[str, str]:
+        last_lt = text.rfind("<")
+        if last_lt == -1:
+            last_lt = text.rfind("|")
+        if last_lt == -1:
+            return text, ""
+        tail = text[last_lt:]
+        for tag in self._TOOL_STARTS:
+            if tag.startswith(tail) or (len(tail) <= len(tag) and tail == tag[:len(tail)]):
+                return text[:last_lt], tail
+        for prefix in ("<|DSML|", "|DSML|", "<tool_calls", "<tool_call", "<invoke"):
+            if prefix.startswith(tail) or (len(tail) <= len(prefix) and tail == prefix[:len(tail)]):
+                return text[:last_lt], tail
+        return text, ""
 
-                    # Check if we've closed all tags
-                    if self._tag_depth <= 0:
-                        # Verify this was actually DSML content
-                        if has_dsml_content(self._buffer):
-                            tool_calls = parse_dsml_invoke(self._buffer)
-                            result.tool_calls.extend(tool_calls)
-                        else:
-                            self._text_buffer = self._buffer + self._text_buffer
+    def _try_finish_capture(self) -> Optional[tuple[str, list[dict], str]]:
+        if not self._capture_buf:
+            return None
+        if not self._is_capture_complete():
+            return None
+        # Parse the captured block as DSML tool calls
+        tool_calls = parse_dsml_invoke(self._capture_buf)
+        if tool_calls:
+            return ("", tool_calls, "")
+        return (self._capture_buf, None, "")
 
-                        self._buffer = ""
-                        self._state = SieveState.NORMAL
-                        self._in_dsml_tag = False
-                        self._tag_depth = 0
-
-        # Check if we're mid-capture
-        if self._state == SieveState.CAPTURING:
-            result.pending = True
-
-        # Flush any remaining normal text
-        if self._text_buffer:
-            result.text_parts.append(self._text_buffer)
-            self._text_buffer = ""
-
-        return result
-
-    def flush(self) -> FeedResult:
-        """Called when stream ends. Handles unclosed DSML tags gracefully.
-
-        If a DSML capture was in progress and never closed:
-        - Treat the captured content as normal text
-        - No tool calls are generated
-        """
-        result = FeedResult()
-
-        # Flush any text left in buffer
-        if self._text_buffer:
-            result.text_parts.append(self._text_buffer)
-            self._text_buffer = ""
-
-        # If mid-capture, the buffer was probably not DSML — return as text
-        if self._buffer and self._state == SieveState.CAPTURING:
-            result.text_parts.append(self._buffer)
-            self._buffer = ""
-
-        self._state = SieveState.NORMAL
-        return result
-
-    def reset(self):
-        """Reset sieve to initial state."""
-        self._state = SieveState.NORMAL
-        self._buffer = ""
-        self._text_buffer = ""
-        self._in_dsml_tag = False
-        self._tag_depth = 0
+    def _is_capture_complete(self) -> bool:
+        buf = self._capture_buf
+        if "<|DSML|tool_calls>" in buf or "<tool_calls>" in buf:
+            return "</|DSML|tool_calls>" in buf or "</tool_calls>" in buf
+        if "<invoke " in buf or "<|DSML|invoke " in buf:
+            return "</invoke>" in buf or "</|DSML|invoke>" in buf
+        return False
