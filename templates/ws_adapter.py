@@ -27,9 +27,14 @@ class WebSocketChatAdapter:
         ws_url: str,
         headers: dict,
         dsml_enabled: bool = True,
+        supported_params: Optional[list] = None,
     ):
         self.ws_url = ws_url
         self.headers = headers
+
+        # ── Dynamic parameter passthrough ─────────────────────────────
+        # OpenAI params the target API supports (analysis.supported_params).
+        self.supported_params: list[str] = list(supported_params or [])
 
         # ── Send side ───────────────────────────────────────────────
         # Template of the JSON frame to send (from HAR first send message).
@@ -51,6 +56,10 @@ class WebSocketChatAdapter:
         # ── Init messages ────────────────────────────────────────────
         # Messages to send right after connect (auth, init, etc.).
         self.init_messages: list[dict] = []
+
+        # ── Timeout ───────────────────────────────────────────────────
+        # Per-frame receive timeout (seconds).
+        self._recv_timeout: float = 120.0
 
         # ── DSML ─────────────────────────────────────────────────────
         self.dsml_enabled = dsml_enabled
@@ -124,6 +133,12 @@ class WebSocketChatAdapter:
         if stream:
             payload["stream"] = True
 
+        # Dynamic passthrough: only copy params the target API supports
+        for param in self.supported_params:
+            val = kwargs.get(param)
+            if val is not None:
+                payload[param] = val
+
         return payload
 
     # ── Non-streaming request ───────────────────────────────────────
@@ -132,26 +147,36 @@ class WebSocketChatAdapter:
         """Send a frame over WebSocket, wait for the complete response,
         return OpenAI-format dict.
 
-        For non-streaming: connect → send → collect receive frames
-        until a "done" signal → parse → return.
+        Non-streaming targets usually answer with a single frame: read exactly
+        one frame unless the target is known to stream multiple frames. A
+        timeout guards against servers that never send a done signal.
         """
         ws = await self._connect()
         try:
             await ws.send(json.dumps(payload, ensure_ascii=False))
 
             full_text = ""
-            done = False
-            while not done:
-                raw = await ws.recv()
+            if not self.receive_is_streaming:
+                # Non-streaming: the full answer arrives in one frame
+                raw = await asyncio.wait_for(ws.recv(), timeout=self._recv_timeout)
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8")
                 text = self._extract_content_from_frame(raw)
                 if text is not None:
                     full_text += text
-
-                # Check for done signal
-                if self._is_done_frame(raw):
-                    done = True
+            else:
+                while True:
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=self._recv_timeout)
+                    except asyncio.TimeoutError:
+                        break  # no more frames — treat as response end
+                    if isinstance(raw, bytes):
+                        raw = raw.decode("utf-8")
+                    if self._is_done_frame(raw):
+                        break
+                    text = self._extract_content_from_frame(raw)
+                    if text is not None:
+                        full_text += text
 
             return self.convert_response({"text": full_text})
         finally:
@@ -172,37 +197,34 @@ class WebSocketChatAdapter:
         try:
             await ws.send(json.dumps(payload, ensure_ascii=False))
 
-            async for raw in ws:
+            while True:
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=self._recv_timeout)
+                except asyncio.TimeoutError:
+                    break  # no more frames — treat as stream end
+
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8")
+
+                # Check done BEFORE extracting content: a done frame often
+                # carries no content and must not be skipped (avoid hang).
+                if self._is_done_frame(raw):
+                    break
 
                 text = self._extract_content_from_frame(raw)
                 if text is None:
                     continue
 
                 if sieve:
-                    result = sieve.feed(text)
-                    for t in result.text_parts:
-                        if t:
-                            yield self._build_content_chunk(t)
-                    for tc in result.tool_calls:
-                        yield from self._build_tool_calls_chunks(tc)
-                    if result.pending:
-                        continue
+                    for chunk in self._sieve_chunks(sieve.feed(text)):
+                        yield chunk
                 else:
                     if text:
                         yield self._build_content_chunk(text)
 
-                if self._is_done_frame(raw):
-                    break
-
             if sieve:
-                flush_result = sieve.flush()
-                for t in flush_result.text_parts:
-                    if t:
-                        yield self._build_content_chunk(t)
-                for tc in flush_result.tool_calls:
-                    yield from self._build_tool_calls_chunks(tc)
+                for chunk in self._sieve_chunks(sieve.flush()):
+                    yield chunk
 
             yield b"data: [DONE]\n\n"
         finally:
@@ -286,6 +308,20 @@ class WebSocketChatAdapter:
         return raw.strip() == "[DONE]"
 
     # ── Response formatting ─────────────────────────────────────────
+
+    def _sieve_chunks(self, events):
+        """Convert StreamSieve events (list[SieveEvent]) into SSE chunks.
+
+        Sync generator — safe to iterate with `for ...: yield ...` inside
+        the async stream_request.
+        """
+        for ev in events:
+            if ev.type == "text":
+                if ev.data:
+                    yield self._build_content_chunk(ev.data)
+            elif ev.type == "tool_calls":
+                for tc in ev.data:
+                    yield from self._build_tool_calls_chunks(tc)
 
     def _build_content_chunk(self, text: str) -> bytes:
         chunk = {"choices": [{"delta": {"content": text}, "index": 0}]}

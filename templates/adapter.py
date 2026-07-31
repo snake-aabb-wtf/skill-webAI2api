@@ -15,7 +15,8 @@ from tool_sieve import StreamSieve
 class ChatAdapter:
     """Adapter that converts between OpenAI format and the target chat API format."""
 
-    def __init__(self, cookies: str, base_url: str, dsml_enabled: bool = True):
+    def __init__(self, cookies: str, base_url: str, dsml_enabled: bool = True,
+                 supported_params: Optional[list] = None):
         self.headers = {
             "Cookie": cookies,
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -29,6 +30,12 @@ class ChatAdapter:
 
         # TODO: set the actual chat endpoint path
         self.chat_endpoint = "/api/chat"
+
+        # ── Dynamic parameter passthrough ─────────────────────────────
+        # OpenAI params the target API supports, inferred from the HAR by
+        # har_parser (analysis.supported_params). convert_request() only
+        # forwards kwargs whose canonical name is in this list.
+        self.supported_params: list[str] = list(supported_params or [])
 
         # ── Auth challenge handling (PoW, etc.) ──────────────────────
         self.auth_type = "none"  # "none", "pow", "token_refresh"
@@ -110,10 +117,17 @@ class ChatAdapter:
         last_msg = messages[-1]["content"] if messages else ""
         if isinstance(last_msg, list):
             last_msg = " ".join(p.get("text", "") for p in last_msg if p.get("type") == "text")
-        return {
+        payload = {
             "prompt": last_msg,
             "stream": stream,
         }
+        # Dynamic passthrough: only copy params the target API supports
+        # (from analysis.supported_params). Unsupported params are dropped.
+        for param in self.supported_params:
+            val = kwargs.get(param)
+            if val is not None:
+                payload[param] = val
+        return payload
 
     # ── DSML: response handling ─────────────────────────────────────
 
@@ -171,23 +185,24 @@ class ChatAdapter:
             resp = await client.post(f"{self.base_url}{self.chat_endpoint}", json=payload)
             resp.raise_for_status()
 
-            # Try to get the full response text for DSML detection
+            # Parse JSON response; fall back to raw text only when the body is not JSON.
+            # Other errors (conversion, DSML parse, ...) propagate instead of being swallowed.
             try:
                 data = resp.json()
-                # Convert to string and check for DSML
-                text = json.dumps(data, ensure_ascii=False)
-                if self.dsml_enabled and self.dsml_ready and has_dsml_content(text):
-                    # Response contains DSML — extract content field and parse
-                    content = self._extract_content_from_json(data)
-                    if content:
-                        return self.convert_with_dsml(content)
-                return self.convert_response(data)
-            except Exception:
-                text = await resp.aread()
-                text = text.decode("utf-8")
+            except ValueError:
+                text = (await resp.aread()).decode("utf-8")
                 if self.dsml_enabled and self.dsml_ready and has_dsml_content(text):
                     return self.convert_with_dsml(text)
                 return self.convert_response({"text": text})
+
+            # Convert to string and check for DSML
+            text = json.dumps(data, ensure_ascii=False)
+            if self.dsml_enabled and self.dsml_ready and has_dsml_content(text):
+                # Response contains DSML — extract content field and parse
+                content = self._extract_content_from_json(data)
+                if content:
+                    return self.convert_with_dsml(content)
+            return self.convert_response(data)
 
     # ── Streaming request ───────────────────────────────────────────
 
@@ -204,6 +219,8 @@ class ChatAdapter:
             async with client.stream(
                 "POST", f"{self.base_url}{self.chat_endpoint}", json=payload
             ) as resp:
+                # Fail loudly on upstream errors instead of returning an empty stream
+                resp.raise_for_status()
                 sieve = StreamSieve() if use_sieve else None
                 current_event = ""
 
@@ -221,17 +238,20 @@ class ChatAdapter:
                         raw = line[6:]
                         if raw.strip() == "[DONE]":
                             if sieve:
-                                flush_result = sieve.flush()
-                                for text in flush_result.text_parts:
-                                    if text:
-                                        yield self._build_content_chunk(text)
-                                    for tc in flush_result.tool_calls:
-                                        yield from self._build_tool_calls_chunks(tc)
+                                for chunk in self._sieve_chunks(sieve.flush()):
+                                    yield chunk
                             yield b"data: [DONE]\n\n"
                             return
                         try:
                             data = json.loads(raw)
                         except json.JSONDecodeError:
+                            # raw_text SSE format: the data line IS the content
+                            if raw.strip():
+                                if sieve:
+                                    for chunk in self._sieve_chunks(sieve.feed(raw)):
+                                        yield chunk
+                                else:
+                                    yield self._build_content_chunk(raw)
                             continue
                     elif line.startswith("{"):
                         try:
@@ -246,25 +266,15 @@ class ChatAdapter:
                         continue
 
                     if sieve:
-                        result = sieve.feed(content)
-                        for text in result.text_parts:
-                            if text:
-                                yield self._build_content_chunk(text)
-                        for tc in result.tool_calls:
-                            yield from self._build_tool_calls_chunks(tc)
-                        if result.pending:
-                            continue
+                        for chunk in self._sieve_chunks(sieve.feed(content)):
+                            yield chunk
                     else:
                         if content:
                             yield self._build_content_chunk(content)
 
                 if sieve:
-                    flush_result = sieve.flush()
-                    for text in flush_result.text_parts:
-                        if text:
-                            yield self._build_content_chunk(text)
-                    for tc in flush_result.tool_calls:
-                        yield from self._build_tool_calls_chunks(tc)
+                    for chunk in self._sieve_chunks(sieve.flush()):
+                        yield chunk
 
                 yield b"data: [DONE]\n\n"
 
@@ -300,6 +310,20 @@ class ChatAdapter:
         if "data" in data and isinstance(data["data"], dict):
             return self._extract_content_from_json(data["data"])
         return None
+
+    def _sieve_chunks(self, events):
+        """Convert StreamSieve events (list[SieveEvent]) into SSE chunks.
+
+        Sync generator — safe to iterate with `for ...: yield ...` inside
+        the async stream_request.
+        """
+        for ev in events:
+            if ev.type == "text":
+                if ev.data:
+                    yield self._build_content_chunk(ev.data)
+            elif ev.type == "tool_calls":
+                for tc in ev.data:
+                    yield from self._build_tool_calls_chunks(tc)
 
     def _build_content_chunk(self, text: str) -> bytes:
         """Build a text delta as an OpenAI SSE chunk."""

@@ -130,7 +130,11 @@ def _score_entry(entry: dict) -> int:
 
 
 def _find_chat_entry(entries: list) -> Optional[int]:
-    """Find the entry most likely to be the chat API call."""
+    """Find the entry most likely to be the chat API call.
+
+    Only entries with score >= 0 qualify (per SKILL.md); a purely negative
+    score means nothing matched and we should not guess.
+    """
     best_score = -1000
     best_idx = -1
     for i, entry in enumerate(entries):
@@ -138,7 +142,7 @@ def _find_chat_entry(entries: list) -> Optional[int]:
         if score > best_score:
             best_score = score
             best_idx = i
-    return best_idx if best_idx >= 0 else None
+    return best_idx if best_score >= 0 else None
 
 
 def _extract_cookies(req_headers: list[dict]) -> str:
@@ -349,10 +353,11 @@ def _find_websocket_entry(entries: list) -> Optional[dict]:
         if not sends or not receives:
             continue
 
-        # Check opcode — we only support text frames (opcode 1)
-        for m in ws_messages:
-            if m.get("opcode") not in (None, 1):
-                continue
+        # Check opcode — we only support text frames (opcode 1).
+        # If ANY frame in this entry is a binary frame (opcode 2 etc.),
+        # skip the whole entry: the adapter cannot decode it.
+        if any(m.get("opcode") not in (None, 1) for m in ws_messages):
+            continue
 
         # Score: does this look like a chat conversation?
         chat_score = 0
@@ -628,9 +633,25 @@ def parse_har(har_path: str) -> HarAnalysis:
 
     analysis = HarAnalysis()
 
+    # Detect BOTH transports up front: HTTP chat entry and/or WebSocket entry.
+    # If no HTTP chat entry exists (WebSocket-only HAR), fall back to WS.
     chat_idx = _find_chat_entry(entries)
-    if chat_idx is None:
+    ws_info = _find_websocket_entry(entries)
+
+    if chat_idx is None and ws_info is None:
         raise ValueError("Could not identify the chat API request in the HAR file")
+
+    if ws_info is not None:
+        analysis.has_websocket = True
+        analysis.ws = _analyze_websocket(ws_info)
+
+    if chat_idx is None:
+        # WebSocket-only HAR: populate base_url from the WS URL for tooling
+        if analysis.ws and analysis.ws.ws_url:
+            parsed_ws = urlparse(analysis.ws.ws_url)
+            scheme = "https" if parsed_ws.scheme == "wss" else "http"
+            analysis.base_url = f"{scheme}://{parsed_ws.netloc}"
+        return analysis
 
     analysis.chat_entry_index = chat_idx
     chat_entry = entries[chat_idx]
@@ -691,12 +712,6 @@ def parse_har(har_path: str) -> HarAnalysis:
                         parts.append(f"{name}={value}")
                 if parts:
                     analysis.cookies = "; ".join(parts)
-
-    # ── WebSocket detection ──────────────────────────────────────
-    ws_info = _find_websocket_entry(entries)
-    if ws_info is not None:
-        analysis.has_websocket = True
-        analysis.ws = _analyze_websocket(ws_info)
 
     seen = set()
     for entry in entries:

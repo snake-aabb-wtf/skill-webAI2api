@@ -50,7 +50,7 @@ It scores every HAR entry by these rules (higher = more likely):
 
 The entry with the highest score >= 0 is the chat API.
 
-### 0.3 WebSocket detection (fallback from HTTP)
+### 0.2 WebSocket detection (fallback from HTTP)
 
 If no HTTP POST entry scored >= 0, or if a `response.status == 101` (Switching Protocols) entry is found, `parse_har` tries WebSocket detection:
 
@@ -75,7 +75,7 @@ The WS entry also provides:
 - **Init messages**: any send messages that lack chat content keys (likely auth/init frames to replay on connect)
 - **Streaming detection**: if ≥3 receive frames for a single send → `receive_is_streaming = True`
 
-### 0.2 What `analysis` contains
+### 0.3 What `analysis` contains
 
 ```python
 analysis.base_url              # "https://chat.example.com"
@@ -717,7 +717,7 @@ When Cookie expires, the user just re-opens `config_tool.py`, selects the same H
 
 Run this exact verification protocol, in order:
 
-### 6.1 Non-streaming test
+### 7.1 Non-streaming test
 
 ```python
 import httpx
@@ -739,7 +739,7 @@ async def verify_non_streaming():
     return True
 ```
 
-### 6.2 Streaming test
+### 7.2 Streaming test
 
 ```python
 async def verify_streaming():
@@ -763,7 +763,7 @@ async def verify_streaming():
     return True
 ```
 
-### 6.3 WebSocket verification (only when `has_websocket`)
+### 7.3 WebSocket verification (only when `has_websocket`)
 
 ```python
 import websockets
@@ -819,7 +819,7 @@ async def verify_ws_streaming():
         await ws.close()
 ```
 
-### 6.4 Failure recovery
+### 7.4 Failure recovery
 
 | Failure | Root cause | Fix |
 |---------|-----------|-----|
@@ -869,7 +869,7 @@ curl -s -N http://localhost:8000/v1/chat/completions \
 2. `ws_adapter.py` — WebSocket adapter (if `has_websocket` is True)
 3. `config_tool.py` — GUI configurator (HAR → .env, with Cookie update support)
 4. `server.py` — from template (no changes needed)
-3. `.env.example`:
+5. `.env.example`:
    ```
    TARGET_URL=https://chat.example.com
    COOKIES=...
@@ -879,9 +879,9 @@ curl -s -N http://localhost:8000/v1/chat/completions \
    API_KEY=sk-web2api-placeholder
    DSML_ENABLED=true
    ```
-4. `requirements.txt`: `fastapi`, `uvicorn`, `httpx`, `python-dotenv`, `pydantic`, `websockets`
-5. Start command and E2E verification output
-6. Integration guide: `OPENAI_API_BASE=http://localhost:8000/v1`
+6. `requirements.txt`: `fastapi`, `uvicorn`, `httpx`, `python-dotenv`, `pydantic`, `websockets`
+7. Start command and E2E verification output
+8. Integration guide: `OPENAI_API_BASE=http://localhost:8000/v1`
 
 ---
 
